@@ -1,17 +1,10 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { createRequire } from 'node:module';
-import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const require = createRequire(import.meta.url);
-const envFile = path.resolve('.env.local');
-if (fs.existsSync(envFile)) {
-  for (const line of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
-    const match = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
-    if (match && process.env[match[1]] === undefined) process.env[match[1]] = match[2];
-  }
-}
 const database = require('./electron/database.cjs');
 const handlers = Object.fromEntries([
   ['connect', database.connect], ['overview', database.getOverview],
@@ -26,6 +19,7 @@ function localDatabasePreview() {
   return {
     name: 'shelfline-local-database-preview',
     configureServer(server) {
+      void database.initialize(path.join(os.tmpdir(), 'shelfline-library-preview'));
       server.middlewares.use('/__shelfline', (request, response, next) => {
         if (request.method !== 'POST') return next();
         const method = decodeURIComponent(new URL(request.url, 'http://127.0.0.1').pathname.slice(1));

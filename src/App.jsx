@@ -492,7 +492,7 @@ export default function App() {
       setConnectionError('');
     } catch (error) {
       setConnection('error');
-      setConnectionError(error.message || 'Could not load data from LibraryDB.');
+      setConnectionError(error.message || 'Could not load the embedded LibraryDB copy.');
     } finally {
       setLoading(false);
     }
@@ -507,7 +507,7 @@ export default function App() {
       setData((current) => ({ ...current, overview: status }));
     } catch (error) {
       setConnection('error');
-      setConnectionError(error.message || 'Could not connect to LibraryDB.');
+      setConnectionError(error.message || 'Could not load the embedded LibraryDB copy.');
     }
   }, []);
 
@@ -613,16 +613,16 @@ export default function App() {
         </nav>
         <div className="sidebar-spacer" />
         <div className="sidebar-card"><span className="sidebar-card-icon"><BookOpen size={17} /></span><div><strong>One collection</strong><span>Well kept, easy to lend.</span></div></div>
-        <div className="sidebar-bottom"><span className={`connection-light connection-${connection}`} /><div><strong>{connection === 'connected' ? 'Connected' : connection === 'connecting' ? 'Connecting' : 'Offline'}</strong><span>SQL Server · {data.overview?.databaseName || 'LibraryDB'}</span></div><button type="button" className="tiny-refresh" onClick={connect} aria-label="Reconnect to database" title="Reconnect"><RotateCcw size={14} /></button></div>
+        <div className="sidebar-bottom"><span className={`connection-light connection-${connection}`} /><div><strong>{connection === 'connected' ? 'Local copy ready' : connection === 'connecting' ? 'Loading copy' : 'Copy unavailable'}</strong><span>Embedded data · {data.overview?.databaseName || 'LibraryDB'}</span></div><button type="button" className="tiny-refresh" onClick={connect} aria-label="Reload embedded library data" title="Reload copy"><RotateCcw size={14} /></button></div>
       </aside>
 
       <main className="main-workspace">
         <header className="topbar">
           <div className="crumb"><span>Library</span><span className="crumb-slash">/</span><strong>{currentLabel}</strong></div>
-          <div className="topbar-tools"><div className="connection-chip"><span className={`connection-light connection-${connection}`} />{connection === 'connected' ? 'Database connected' : connection === 'connecting' ? 'Connecting…' : 'Connection issue'}</div><span className="topbar-divider" /><span className="today-label"><CalendarDays size={15} />{new Intl.DateTimeFormat('en', { weekday: 'short', month: 'short', day: 'numeric' }).format(new Date())}</span></div>
+          <div className="topbar-tools"><div className="connection-chip"><span className={`connection-light connection-${connection}`} />{connection === 'connected' ? 'Embedded copy ready' : connection === 'connecting' ? 'Loading library copy…' : 'Library copy issue'}</div><span className="topbar-divider" /><span className="today-label"><CalendarDays size={15} />{new Intl.DateTimeFormat('en', { weekday: 'short', month: 'short', day: 'numeric' }).format(new Date())}</span></div>
         </header>
         <div className="page-content" key={page}>
-          {connectionError && <div className={`connection-banner ${connection === 'error' ? 'banner-error' : ''}`} role="alert"><span className="banner-icon"><CircleAlert size={17} /></span><div><strong>{connection === 'error' ? 'Could not reach LibraryDB' : 'Database message'}</strong><span>{connectionError}</span></div><Button size="small" onClick={connect}><RefreshCw size={14} />Try again</Button></div>}
+          {connectionError && <div className={`connection-banner ${connection === 'error' ? 'banner-error' : ''}`} role="alert"><span className="banner-icon"><CircleAlert size={17} /></span><div><strong>{connection === 'error' ? 'Could not load library copy' : 'Library copy message'}</strong><span>{connectionError}</span></div><Button size="small" onClick={connect}><RefreshCw size={14} />Try again</Button></div>}
           {pageContent}
           <footer className="page-footer"><span><span className="footer-mark" />Shelfline keeps your library in circulation.</span><span>Ctrl K to search · Alt 1–5 to move around</span></footer>
         </div>

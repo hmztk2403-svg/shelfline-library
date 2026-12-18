@@ -1,19 +1,6 @@
-const fs = require('node:fs');
 const path = require('node:path');
 const { app, BrowserWindow, ipcMain, Menu, shell } = require('electron');
 const database = require('./database.cjs');
-
-function loadLocalEnvironment() {
-  const file = app.isPackaged
-    ? path.join(process.resourcesPath, 'shelfline.env')
-    : path.join(app.getAppPath(), '.env.local');
-  if (!fs.existsSync(file)) return;
-  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
-    const match = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
-    if (!match || process.env[match[1]] !== undefined) continue;
-    process.env[match[1]] = match[2].replace(/^(['"])(.*)\1$/, '$2');
-  }
-}
 
 function register(channel, handler) {
   ipcMain.handle(channel, (_event, ...args) => handler(...args));
@@ -73,11 +60,11 @@ function createWindow() {
   return window;
 }
 
-loadLocalEnvironment();
 Menu.setApplicationMenu(null);
 registerHandlers();
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  await database.initialize(app.getPath('userData'));
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

@@ -1,269 +1,230 @@
-const sql = require('mssql');
+const fs = require('node:fs');
+const path = require('node:path');
+const seed = require('./embedded-data.cjs');
 
-let poolPromise;
+let state;
+let databaseFile;
 
-function config() {
-  const password = process.env.LIBRARY_DB_PASSWORD;
-  if (!password) {
-    throw new Error('Database password is missing. Set LIBRARY_DB_PASSWORD in .env.local.');
-  }
-  return {
-    server: process.env.LIBRARY_DB_SERVER || 'localhost',
-    port: Number(process.env.LIBRARY_DB_PORT || 1433),
-    database: process.env.LIBRARY_DB_NAME || 'LibraryDB',
-    user: process.env.LIBRARY_DB_USER || 'sa',
-    password,
-    connectionTimeout: 7000,
-    requestTimeout: 15000,
-    pool: { max: 5, min: 0, idleTimeoutMillis: 30000 },
-    options: { encrypt: true, trustServerCertificate: true, enableArithAbort: true },
-  };
-}
-
-async function getPool() {
-  if (!poolPromise) {
-    const pool = new sql.ConnectionPool(config());
-    pool.on('error', () => { poolPromise = undefined; });
-    poolPromise = pool.connect().catch((error) => {
-      poolPromise = undefined;
-      throw error;
-    });
-  }
-  return poolPromise;
-}
+const REPORTS = [
+  { id: 'available-items', name: 'Available items', description: 'Titles not currently checked out.' },
+  { id: 'late-loans', name: 'Late loans', description: 'Open loans past their due date.' },
+  { id: 'loans-per-member', name: 'Loans per member', description: 'Borrowing volume by member.' },
+  { id: 'unpaid-fines', name: 'Unpaid fines per member', description: 'Outstanding balances grouped by member.' },
+  { id: 'items-per-type', name: 'Items per type', description: 'Collection size for each item type.' },
+  { id: 'items-with-authors', name: 'Items with authors', description: 'Titles, authors, and catalogue types.' },
+  { id: 'never-borrowed', name: 'Never borrowed', description: 'Items with no loan history.' },
+  { id: 'members-never-borrowed', name: 'Members who never borrowed', description: 'Registered members with no loans.' },
+  { id: 'users-and-librarians', name: 'Members and librarians (UNION)', description: 'Unique names across both groups.' },
+  { id: 'shared-names', name: 'Names in both (INTERSECT)', description: 'Names appearing in both groups.' },
+];
 
 function requiredText(value, label, maxLength) {
-  const text = String(value ?? '').trim();
-  if (!text) throw new Error(`${label} is required.`);
-  if (text.length > maxLength) throw new Error(`${label} must be ${maxLength} characters or fewer.`);
-  return text;
+  const result = String(value ?? '').trim();
+  if (!result) throw new Error(`${label} is required.`);
+  if (result.length > maxLength) throw new Error(`${label} must be ${maxLength} characters or fewer.`);
+  return result;
 }
 
 function positiveId(value, label = 'ID') {
   const id = Number(value);
-  if (!Number.isInteger(id) || id < 1) throw new Error(`${label} is invalid.`);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error(`${label} is invalid.`);
   return id;
 }
 
 function validDate(value, label) {
   const date = String(value ?? '').trim();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error(`${label} must be a valid date in YYYY-MM-DD format.`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error(`${label} must use YYYY-MM-DD.`);
   const parsed = new Date(`${date}T00:00:00.000Z`);
   if (Number.isNaN(parsed.valueOf()) || parsed.toISOString().slice(0, 10) !== date) {
-    throw new Error(`${label} must be a valid date in YYYY-MM-DD format.`);
+    throw new Error(`${label} must be a real date in YYYY-MM-DD format.`);
   }
   return date;
 }
 
-function reportDefinitions() {
-  return [
-    { id: 'available-items', name: 'Available items', description: 'Titles not currently checked out.', sql: `
-      SELECT i.Item_ID, i.Title, t.Type_Name
-      FROM dbo.Item i JOIN dbo.[Type] t ON t.Type_ID = i.Type_ID
-      WHERE NOT EXISTS (
-        SELECT 1 FROM dbo.Loan_Item li JOIN dbo.Loan l ON l.Loan_ID = li.Loan_ID
-        WHERE li.Item_ID = i.Item_ID AND l.Return_Date IS NULL)
-      ORDER BY i.Title` },
-    { id: 'late-loans', name: 'Late loans', description: 'Open loans past their due date.', sql: `
-      SELECT l.Loan_ID, u.Name, i.Title, l.Due_Date
-      FROM dbo.Loan l JOIN dbo.[User] u ON u.User_ID = l.User_ID
-      JOIN dbo.Loan_Item li ON li.Loan_ID = l.Loan_ID JOIN dbo.Item i ON i.Item_ID = li.Item_ID
-      WHERE l.Return_Date IS NULL AND l.Due_Date < CAST(GETDATE() AS DATE)
-      ORDER BY l.Due_Date` },
-    { id: 'loans-per-member', name: 'Loans per member', description: 'Borrowing volume by member.', sql: `
-      SELECT u.Name, COUNT(*) AS LoansCount
-      FROM dbo.Loan l JOIN dbo.[User] u ON u.User_ID = l.User_ID
-      GROUP BY u.Name ORDER BY LoansCount DESC` },
-    { id: 'unpaid-fines', name: 'Unpaid fines per member', description: 'Outstanding balances grouped by member.', sql: `
-      SELECT u.Name, SUM(f.Amount) AS Unpaid
-      FROM dbo.Fine f JOIN dbo.Loan l ON l.Loan_ID = f.Loan_ID
-      JOIN dbo.[User] u ON u.User_ID = l.User_ID
-      WHERE f.Paid_Status = 'Unpaid'
-      GROUP BY u.Name ORDER BY Unpaid DESC` },
-    { id: 'items-per-type', name: 'Items per type', description: 'Collection size for each item type.', sql: `
-      SELECT t.Type_Name, COUNT(*) AS ItemsCount
-      FROM dbo.Item i JOIN dbo.[Type] t ON t.Type_ID = i.Type_ID
-      GROUP BY t.Type_Name ORDER BY ItemsCount DESC` },
-    { id: 'items-with-authors', name: 'Items with authors', description: 'Titles, authors, and catalogue types.', sql: `
-      SELECT i.Title, a.Author_Name, t.Type_Name
-      FROM dbo.Item i JOIN dbo.[Type] t ON t.Type_ID = i.Type_ID
-      JOIN dbo.Item_Author ia ON ia.Item_ID = i.Item_ID
-      JOIN dbo.Author a ON a.Author_ID = ia.Author_ID
-      ORDER BY i.Title` },
-    { id: 'never-borrowed', name: 'Never borrowed', description: 'Items with no loan history.', sql: `
-      SELECT i.Item_ID, i.Title FROM dbo.Item i
-      WHERE NOT EXISTS (SELECT 1 FROM dbo.Loan_Item li WHERE li.Item_ID = i.Item_ID)
-      ORDER BY i.Title` },
-    { id: 'members-never-borrowed', name: 'Members who never borrowed', description: 'Registered members with no loans.', sql: `
-      SELECT u.User_ID, u.Name FROM dbo.[User] u
-      WHERE NOT EXISTS (SELECT 1 FROM dbo.Loan l WHERE l.User_ID = u.User_ID)
-      ORDER BY u.Name` },
-    { id: 'users-and-librarians', name: 'Members and librarians (UNION)', description: 'Unique names across both groups.', sql: `
-      SELECT Name FROM dbo.[User] UNION SELECT Name FROM dbo.Librarian ORDER BY Name` },
-    { id: 'shared-names', name: 'Names in both (INTERSECT)', description: 'Names appearing in both groups.', sql: `
-      SELECT Name FROM dbo.[User] INTERSECT SELECT Name FROM dbo.Librarian ORDER BY Name` },
-  ];
+function localToday() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
 
-const reports = reportDefinitions();
-
-async function connect() {
-  const pool = await getPool();
-  const result = await pool.request().query(`
-    SELECT DB_NAME() AS databaseName,
-      (SELECT COUNT(*) FROM dbo.Item) AS itemCount,
-      (SELECT COUNT(*) FROM dbo.[User]) AS memberCount,
-      (SELECT COUNT(*) FROM dbo.Loan WHERE Return_Date IS NULL) AS openLoanCount,
-      (SELECT COUNT(*) FROM dbo.Fine WHERE Paid_Status = 'Unpaid') AS unpaidFineCount`);
-  return result.recordset[0];
+function nextId(rows) {
+  return rows.reduce((largest, row) => Math.max(largest, row.id), 0) + 1;
 }
 
-async function getOverview() {
-  const pool = await getPool();
-  const result = await pool.request().query(`
-    SELECT
-      (SELECT COUNT(*) FROM dbo.Item) AS itemCount,
-      (SELECT COUNT(*) FROM dbo.[User]) AS memberCount,
-      (SELECT COUNT(*) FROM dbo.Loan WHERE Return_Date IS NULL) AS openLoanCount,
-      (SELECT COUNT(*) FROM dbo.Fine WHERE Paid_Status = 'Unpaid') AS unpaidFineCount,
-      (SELECT COUNT(*) FROM dbo.[Type]) AS typeCount`);
-  return result.recordset[0];
+function persist() {
+  const temporaryFile = `${databaseFile}.tmp`;
+  fs.writeFileSync(temporaryFile, JSON.stringify(state), 'utf8');
+  fs.renameSync(temporaryFile, databaseFile);
 }
 
-async function getTypes() {
-  const pool = await getPool();
-  const result = await pool.request().query('SELECT Type_ID AS id, Type_Name AS name FROM dbo.[Type] ORDER BY Type_Name');
-  return result.recordset;
-}
-
-async function getItems() {
-  const pool = await getPool();
-  const result = await pool.request().query(`
-    SELECT i.Item_ID AS id, i.Title AS title, i.Type_ID AS typeId, t.Type_Name AS type,
-      CASE WHEN EXISTS (
-        SELECT 1 FROM dbo.Loan_Item li JOIN dbo.Loan l ON l.Loan_ID = li.Loan_ID
-        WHERE li.Item_ID = i.Item_ID AND l.Return_Date IS NULL
-      ) THEN 'On loan' ELSE 'Available' END AS status
-    FROM dbo.Item i JOIN dbo.[Type] t ON t.Type_ID = i.Type_ID
-    ORDER BY i.Title`);
-  return result.recordset;
-}
-
-async function saveItem(payload) {
-  const title = requiredText(payload.title, 'Title', 150);
-  const typeId = positiveId(payload.typeId, 'Item type');
-  const pool = await getPool();
-  const request = pool.request().input('Title', sql.NVarChar(150), title).input('TypeID', sql.Int, typeId);
-  if (payload.id) {
-    request.input('ItemID', sql.Int, positiveId(payload.id, 'Item'));
-    const result = await request.query('UPDATE dbo.Item SET Title = @Title, Type_ID = @TypeID WHERE Item_ID = @ItemID');
-    if (!result.rowsAffected[0]) throw new Error('Item no longer exists. Refresh and try again.');
-  } else {
-    await request.query('INSERT INTO dbo.Item (Title, Type_ID) VALUES (@Title, @TypeID)');
-  }
-}
-
-async function deleteItem(value) {
-  const id = positiveId(value, 'Item');
-  const pool = await getPool();
-  const transaction = new sql.Transaction(pool);
-  await transaction.begin();
+function mutate(operation) {
+  const previous = structuredClone(state);
   try {
-    const removeAuthors = new sql.Request(transaction).input('ItemID', sql.Int, id);
-    await removeAuthors.query('DELETE FROM dbo.Item_Author WHERE Item_ID = @ItemID');
-    const removeLoans = new sql.Request(transaction).input('ItemID', sql.Int, id);
-    await removeLoans.query('DELETE FROM dbo.Loan_Item WHERE Item_ID = @ItemID');
-    const remove = new sql.Request(transaction).input('ItemID', sql.Int, id);
-    const result = await remove.query('DELETE FROM dbo.Item WHERE Item_ID = @ItemID');
-    if (!result.rowsAffected[0]) throw new Error('Item no longer exists. Refresh and try again.');
-    await transaction.commit();
+    const result = operation();
+    persist();
+    return result;
   } catch (error) {
-    await transaction.rollback();
+    state = previous;
+    try { fs.rmSync(`${databaseFile}.tmp`, { force: true }); } catch { /* Keep original state intact. */ }
     throw error;
   }
 }
 
+function requireState() {
+  if (!state) throw new Error('The embedded LibraryDB copy is not initialized.');
+  return state;
+}
+
+function memberFor(id) { return state.members.find((row) => row.id === id); }
+function librarianFor(id) { return state.librarians.find((row) => row.id === id); }
+function itemFor(id) { return state.items.find((row) => row.id === id); }
+function typeFor(id) { return state.types.find((row) => row.id === id); }
+function loanFor(id) { return state.loans.find((row) => row.id === id); }
+function hasOpenLoan(itemId) {
+  return state.loanItems.some((link) => link.itemId === itemId && state.loans.some((loan) => loan.id === link.loanId && loan.returnDate === null));
+}
+
+function overview() {
+  requireState();
+  return {
+    databaseName: 'LibraryDB',
+    mode: 'Embedded presentation copy',
+    itemCount: state.items.length,
+    memberCount: state.members.length,
+    openLoanCount: state.loans.filter((loan) => loan.returnDate === null).length,
+    unpaidFineCount: state.fines.filter((fine) => fine.status === 'Unpaid').length,
+    typeCount: state.types.length,
+  };
+}
+
+async function initialize(userDataPath) {
+  fs.mkdirSync(userDataPath, { recursive: true });
+  databaseFile = path.join(userDataPath, 'library-project-v6.json');
+  if (fs.existsSync(databaseFile)) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(databaseFile, 'utf8'));
+      const tables = ['types', 'authors', 'members', 'librarians', 'items', 'itemAuthors', 'loans', 'loanItems', 'fines'];
+      if (tables.every((table) => Array.isArray(saved[table]))) state = saved;
+    } catch { /* Restore a fresh copy from the bundled SQL snapshot. */ }
+  }
+  if (!state) {
+    state = structuredClone(seed);
+    persist();
+  }
+  return overview();
+}
+
+async function connect() { return overview(); }
+async function getOverview() { return overview(); }
+async function getTypes() { requireState(); return [...state.types].sort((a, b) => a.name.localeCompare(b.name)); }
+
+async function getItems() {
+  requireState();
+  return [...state.items].sort((a, b) => a.title.localeCompare(b.title)).map((item) => ({
+    id: item.id,
+    title: item.title,
+    typeId: item.typeId,
+    type: typeFor(item.typeId)?.name ?? 'Unknown type',
+    status: hasOpenLoan(item.id) ? 'On loan' : 'Available',
+  }));
+}
+
+async function saveItem(payload) {
+  requireState();
+  const title = requiredText(payload.title, 'Title', 150);
+  const typeId = positiveId(payload.typeId, 'Item type');
+  if (!typeFor(typeId)) throw new Error('Choose an existing item type.');
+  return mutate(() => {
+    if (payload.id) {
+      const id = positiveId(payload.id, 'Item');
+      const item = itemFor(id);
+      if (!item) throw new Error('Item no longer exists. Refresh and try again.');
+      item.title = title;
+      item.typeId = typeId;
+      return id;
+    }
+    const id = nextId(state.items);
+    state.items.push({ id, title, typeId });
+    return id;
+  });
+}
+
+async function deleteItem(value) {
+  requireState();
+  const id = positiveId(value, 'Item');
+  return mutate(() => {
+    const index = state.items.findIndex((item) => item.id === id);
+    if (index < 0) throw new Error('Item no longer exists. Refresh and try again.');
+    state.itemAuthors = state.itemAuthors.filter((link) => link.itemId !== id);
+    state.loanItems = state.loanItems.filter((link) => link.itemId !== id);
+    state.items.splice(index, 1);
+  });
+}
+
 async function getMembers() {
-  const pool = await getPool();
-  const result = await pool.request().query(`
-    SELECT User_ID AS id, Name AS name, Email AS email, Phone_Number AS phone
-    FROM dbo.[User] ORDER BY Name`);
-  return result.recordset;
+  requireState();
+  return [...state.members].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 async function saveMember(payload) {
+  requireState();
   const name = requiredText(payload.name, 'Name', 100);
   const email = requiredText(payload.email, 'Email', 120);
   const phone = requiredText(payload.phone, 'Phone number', 20);
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('Enter a valid email address.');
-  const pool = await getPool();
-  const request = pool.request()
-    .input('Name', sql.NVarChar(100), name)
-    .input('Email', sql.VarChar(120), email)
-    .input('Phone', sql.VarChar(20), phone);
-  if (payload.id) {
-    request.input('UserID', sql.Int, positiveId(payload.id, 'Member'));
-    const result = await request.query('UPDATE dbo.[User] SET Name = @Name, Email = @Email, Phone_Number = @Phone WHERE User_ID = @UserID');
-    if (!result.rowsAffected[0]) throw new Error('Member no longer exists. Refresh and try again.');
-  } else {
-    await request.query('INSERT INTO dbo.[User] (Name, Email, Phone_Number) VALUES (@Name, @Email, @Phone)');
+  if (state.members.some((member) => member.email.toLowerCase() === email.toLowerCase() && member.id !== Number(payload.id))) {
+    throw new Error('A member with this email already exists.');
   }
+  return mutate(() => {
+    if (payload.id) {
+      const id = positiveId(payload.id, 'Member');
+      const member = memberFor(id);
+      if (!member) throw new Error('Member no longer exists. Refresh and try again.');
+      Object.assign(member, { name, email, phone });
+      return id;
+    }
+    const id = nextId(state.members);
+    state.members.push({ id, name, email, phone });
+    return id;
+  });
 }
 
 async function deleteMember(value) {
+  requireState();
   const id = positiveId(value, 'Member');
-  const pool = await getPool();
-  const transaction = new sql.Transaction(pool);
-  await transaction.begin();
-  try {
-    const fines = new sql.Request(transaction).input('UserID', sql.Int, id);
-    await fines.query('DELETE FROM dbo.Fine WHERE Loan_ID IN (SELECT Loan_ID FROM dbo.Loan WHERE User_ID = @UserID)');
-    const loanItems = new sql.Request(transaction).input('UserID', sql.Int, id);
-    await loanItems.query('DELETE FROM dbo.Loan_Item WHERE Loan_ID IN (SELECT Loan_ID FROM dbo.Loan WHERE User_ID = @UserID)');
-    const loans = new sql.Request(transaction).input('UserID', sql.Int, id);
-    await loans.query('DELETE FROM dbo.Loan WHERE User_ID = @UserID');
-    const member = new sql.Request(transaction).input('UserID', sql.Int, id);
-    const result = await member.query('DELETE FROM dbo.[User] WHERE User_ID = @UserID');
-    if (!result.rowsAffected[0]) throw new Error('Member no longer exists. Refresh and try again.');
-    await transaction.commit();
-  } catch (error) {
-    await transaction.rollback();
-    throw error;
-  }
+  return mutate(() => {
+    if (!memberFor(id)) throw new Error('Member no longer exists. Refresh and try again.');
+    const memberLoanIds = new Set(state.loans.filter((loan) => loan.userId === id).map((loan) => loan.id));
+    state.fines = state.fines.filter((fine) => !memberLoanIds.has(fine.loanId));
+    state.loanItems = state.loanItems.filter((link) => !memberLoanIds.has(link.loanId));
+    state.loans = state.loans.filter((loan) => loan.userId !== id);
+    state.members = state.members.filter((member) => member.id !== id);
+  });
 }
 
 async function getLoanOptions() {
-  const pool = await getPool();
-  const [users, librarians, items] = await Promise.all([
-    pool.request().query('SELECT User_ID AS id, Name AS name FROM dbo.[User] ORDER BY Name'),
-    pool.request().query('SELECT Librarian_ID AS id, Name AS name FROM dbo.Librarian ORDER BY Name'),
-    pool.request().query(`
-      SELECT i.Item_ID AS id, i.Title AS title FROM dbo.Item i
-      WHERE NOT EXISTS (
-        SELECT 1 FROM dbo.Loan_Item li JOIN dbo.Loan l ON l.Loan_ID = li.Loan_ID
-        WHERE li.Item_ID = i.Item_ID AND l.Return_Date IS NULL)
-      ORDER BY i.Title`),
-  ]);
-  return { users: users.recordset, librarians: librarians.recordset, items: items.recordset };
+  requireState();
+  return {
+    users: [...state.members].sort((a, b) => a.name.localeCompare(b.name)).map(({ id, name }) => ({ id, name })),
+    librarians: [...state.librarians].sort((a, b) => a.name.localeCompare(b.name)).map(({ id, name }) => ({ id, name })),
+    items: [...state.items].filter((item) => !hasOpenLoan(item.id)).sort((a, b) => a.title.localeCompare(b.title)).map(({ id, title }) => ({ id, title })),
+  };
 }
 
 async function getLoans() {
-  const pool = await getPool();
-  const result = await pool.request().query(`
-    SELECT l.Loan_ID AS id, u.Name AS member, lib.Name AS librarian,
-      CONVERT(varchar(10), l.Borrow_Date, 23) AS borrowDate,
-      CONVERT(varchar(10), l.Due_Date, 23) AS dueDate,
-      CONVERT(varchar(10), l.Return_Date, 23) AS returnDate,
-      STUFF((SELECT ', ' + i.Title
-        FROM dbo.Loan_Item li JOIN dbo.Item i ON i.Item_ID = li.Item_ID
-        WHERE li.Loan_ID = l.Loan_ID ORDER BY i.Title FOR XML PATH('')), 1, 2, '') AS items
-    FROM dbo.Loan l JOIN dbo.[User] u ON u.User_ID = l.User_ID
-    JOIN dbo.Librarian lib ON lib.Librarian_ID = l.Librarian_ID
-    ORDER BY l.Loan_ID DESC`);
-  return result.recordset;
+  requireState();
+  return [...state.loans].sort((a, b) => b.id - a.id).map((loan) => ({
+    id: loan.id,
+    member: memberFor(loan.userId)?.name ?? 'Unknown member',
+    librarian: librarianFor(loan.librarianId)?.name ?? 'Unknown librarian',
+    borrowDate: loan.borrowDate,
+    dueDate: loan.dueDate,
+    returnDate: loan.returnDate,
+    items: state.loanItems.filter((link) => link.loanId === loan.id).map((link) => itemFor(link.itemId)?.title).filter(Boolean).sort().join(', '),
+  }));
 }
 
 async function createLoan(payload) {
+  requireState();
   const userId = positiveId(payload.userId, 'Member');
   const librarianId = positiveId(payload.librarianId, 'Librarian');
   const borrowDate = validDate(payload.borrowDate, 'Borrow date');
@@ -271,120 +232,164 @@ async function createLoan(payload) {
   if (dueDate < borrowDate) throw new Error('Due date must be on or after the borrow date.');
   const itemIds = [...new Set((payload.itemIds || []).map((id) => positiveId(id, 'Item')))];
   if (!itemIds.length) throw new Error('Choose at least one available item.');
-
-  const transaction = new sql.Transaction(await getPool());
-  await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
-  try {
-    for (const itemId of itemIds) {
-      const check = new sql.Request(transaction).input('ItemID', sql.Int, itemId);
-      const available = await check.query(`
-        SELECT Item_ID FROM dbo.Item i WITH (UPDLOCK, HOLDLOCK) WHERE i.Item_ID = @ItemID
-        AND NOT EXISTS (SELECT 1 FROM dbo.Loan_Item li JOIN dbo.Loan l ON l.Loan_ID = li.Loan_ID
-                        WHERE li.Item_ID = i.Item_ID AND l.Return_Date IS NULL)`);
-      if (!available.recordset.length) throw new Error('One or more selected items are no longer available. Refresh the list.');
-    }
-    const insertLoan = new sql.Request(transaction)
-      .input('BorrowDate', sql.Date, borrowDate)
-      .input('DueDate', sql.Date, dueDate)
-      .input('UserID', sql.Int, userId)
-      .input('LibrarianID', sql.Int, librarianId);
-    const created = await insertLoan.query(`
-      INSERT INTO dbo.Loan (Borrow_Date, Due_Date, User_ID, Librarian_ID)
-      OUTPUT INSERTED.Loan_ID AS id VALUES (@BorrowDate, @DueDate, @UserID, @LibrarianID)`);
-    const loanId = created.recordset[0].id;
-    for (const itemId of itemIds) {
-      const addItem = new sql.Request(transaction)
-        .input('LoanID', sql.Int, loanId)
-        .input('ItemID', sql.Int, itemId);
-      await addItem.query('INSERT INTO dbo.Loan_Item (Loan_ID, Item_ID) VALUES (@LoanID, @ItemID)');
-    }
-    await transaction.commit();
-    return loanId;
-  } catch (error) {
-    await transaction.rollback();
-    throw error;
+  if (!memberFor(userId)) throw new Error('Choose an existing member.');
+  if (!librarianFor(librarianId)) throw new Error('Choose an existing librarian.');
+  for (const id of itemIds) {
+    if (!itemFor(id) || hasOpenLoan(id)) throw new Error('One or more selected items are no longer available. Refresh the list.');
   }
+  return mutate(() => {
+    const id = nextId(state.loans);
+    state.loans.push({ id, borrowDate, dueDate, returnDate: null, userId, librarianId });
+    for (const itemId of itemIds) state.loanItems.push({ loanId: id, itemId });
+    return id;
+  });
 }
 
 async function returnLoan(value) {
+  requireState();
   const id = positiveId(value, 'Loan');
-  const pool = await getPool();
-  const now = new Date();
-  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  const result = await pool.request()
-    .input('LoanID', sql.Int, id)
-    .input('ReturnDate', sql.Date, today)
-    .query('UPDATE dbo.Loan SET Return_Date = @ReturnDate WHERE Loan_ID = @LoanID AND Return_Date IS NULL');
-  if (!result.rowsAffected[0]) throw new Error('This loan is already returned or no longer exists.');
+  return mutate(() => {
+    const loan = loanFor(id);
+    if (!loan || loan.returnDate !== null) throw new Error('This loan is already returned or no longer exists.');
+    loan.returnDate = localToday();
+  });
 }
 
 async function getFines() {
-  const pool = await getPool();
-  const result = await pool.request().query(`
-    SELECT f.Fine_ID AS id, f.Loan_ID AS loanId, u.Name AS member,
-      CAST(f.Amount AS decimal(8, 2)) AS amount, f.Paid_Status AS status,
-      CONVERT(varchar(10), l.Due_Date, 23) AS dueDate
-    FROM dbo.Fine f JOIN dbo.Loan l ON l.Loan_ID = f.Loan_ID
-    JOIN dbo.[User] u ON u.User_ID = l.User_ID ORDER BY f.Fine_ID DESC`);
-  return result.recordset;
+  requireState();
+  return [...state.fines].sort((a, b) => b.id - a.id).map((fine) => ({
+    id: fine.id,
+    loanId: fine.loanId,
+    member: memberFor(loanFor(fine.loanId)?.userId)?.name ?? 'Unknown member',
+    amount: Number(fine.amount),
+    status: fine.status,
+    dueDate: loanFor(fine.loanId)?.dueDate ?? '',
+  }));
 }
 
 async function getFineOptions() {
-  const pool = await getPool();
-  const result = await pool.request().query(`
-    SELECT l.Loan_ID AS id, u.Name AS member, CONVERT(varchar(10), l.Due_Date, 23) AS dueDate
-    FROM dbo.Loan l JOIN dbo.[User] u ON u.User_ID = l.User_ID
-    WHERE NOT EXISTS (SELECT 1 FROM dbo.Fine f WHERE f.Loan_ID = l.Loan_ID)
-    ORDER BY l.Loan_ID DESC`);
-  return result.recordset;
+  requireState();
+  const loansWithFines = new Set(state.fines.map((fine) => fine.loanId));
+  return [...state.loans].filter((loan) => !loansWithFines.has(loan.id)).sort((a, b) => b.id - a.id).map((loan) => ({
+    id: loan.id,
+    member: memberFor(loan.userId)?.name ?? 'Unknown member',
+    dueDate: loan.dueDate,
+  }));
 }
 
 async function addFine(payload) {
+  requireState();
   const loanId = positiveId(payload.loanId, 'Loan');
   const amount = Number(payload.amount);
   if (!Number.isFinite(amount) || amount <= 0 || amount > 999999.99) throw new Error('Amount must be greater than 0 and no more than 999,999.99.');
-  const pool = await getPool();
-  const result = await pool.request()
-    .input('LoanID', sql.Int, loanId)
-    .input('Amount', sql.Decimal(8, 2), amount)
-    .query(`INSERT INTO dbo.Fine (Amount, Paid_Status, Loan_ID)
-            SELECT @Amount, 'Unpaid', @LoanID
-            WHERE EXISTS (SELECT 1 FROM dbo.Loan WHERE Loan_ID = @LoanID)
-              AND NOT EXISTS (SELECT 1 FROM dbo.Fine WHERE Loan_ID = @LoanID)`);
-  if (!result.rowsAffected[0]) throw new Error('This loan already has a fine or no longer exists. Refresh the list.');
+  if (!loanFor(loanId)) throw new Error('Choose an existing loan.');
+  if (state.fines.some((fine) => fine.loanId === loanId)) throw new Error('This loan already has a fine.');
+  return mutate(() => {
+    const id = nextId(state.fines);
+    state.fines.push({ id, amount: Number(amount.toFixed(2)), status: 'Unpaid', loanId });
+    return id;
+  });
 }
 
 async function markFinePaid(value) {
+  requireState();
   const id = positiveId(value, 'Fine');
-  const pool = await getPool();
-  const result = await pool.request().input('FineID', sql.Int, id)
-    .query("UPDATE dbo.Fine SET Paid_Status = 'Paid' WHERE Fine_ID = @FineID AND Paid_Status <> 'Paid'");
-  if (!result.rowsAffected[0]) throw new Error('This fine is already paid or no longer exists.');
+  return mutate(() => {
+    const fine = state.fines.find((row) => row.id === id);
+    if (!fine || fine.status === 'Paid') throw new Error('This fine is already paid or no longer exists.');
+    fine.status = 'Paid';
+  });
+}
+
+function reportResult(id, rows) {
+  const columns = {
+    'available-items': ['Item_ID', 'Title', 'Type_Name'],
+    'late-loans': ['Loan_ID', 'Name', 'Title', 'Due_Date'],
+    'loans-per-member': ['Name', 'LoansCount'],
+    'unpaid-fines': ['Name', 'Unpaid'],
+    'items-per-type': ['Type_Name', 'ItemsCount'],
+    'items-with-authors': ['Title', 'Author_Name', 'Type_Name'],
+    'never-borrowed': ['Item_ID', 'Title'],
+    'members-never-borrowed': ['User_ID', 'Name'],
+    'users-and-librarians': ['Name'],
+    'shared-names': ['Name'],
+  }[id];
+  return { columns, rows };
 }
 
 async function runReport(id) {
-  const report = reports.find((entry) => entry.id === id);
-  if (!report) throw new Error('Choose a valid report.');
-  const pool = await getPool();
-  const result = await pool.request().query(report.sql);
-  return { columns: result.recordset.columns ? Object.keys(result.recordset.columns) : [], rows: result.recordset };
+  requireState();
+  if (!REPORTS.some((report) => report.id === id)) throw new Error('Choose a valid report.');
+  let rows;
+  switch (id) {
+    case 'available-items':
+      rows = state.items.filter((item) => !hasOpenLoan(item.id)).map((item) => ({ Item_ID: item.id, Title: item.title, Type_Name: typeFor(item.typeId)?.name })).sort((a, b) => a.Title.localeCompare(b.Title));
+      break;
+    case 'late-loans':
+      rows = state.loans.filter((loan) => loan.returnDate === null && loan.dueDate < localToday()).flatMap((loan) => state.loanItems.filter((link) => link.loanId === loan.id).map((link) => ({ Loan_ID: loan.id, Name: memberFor(loan.userId)?.name, Title: itemFor(link.itemId)?.title, Due_Date: loan.dueDate }))).sort((a, b) => a.Due_Date.localeCompare(b.Due_Date));
+      break;
+    case 'loans-per-member': {
+      const counts = new Map();
+      for (const loan of state.loans) {
+        const name = memberFor(loan.userId)?.name;
+        if (name) counts.set(name, (counts.get(name) || 0) + 1);
+      }
+      rows = [...counts].map(([Name, LoansCount]) => ({ Name, LoansCount })).sort((a, b) => b.LoansCount - a.LoansCount);
+      break;
+    }
+    case 'unpaid-fines': {
+      const totals = new Map();
+      for (const fine of state.fines.filter((row) => row.status === 'Unpaid')) {
+        const name = memberFor(loanFor(fine.loanId)?.userId)?.name;
+        if (name) totals.set(name, (totals.get(name) || 0) + Number(fine.amount));
+      }
+      rows = [...totals].map(([Name, Unpaid]) => ({ Name, Unpaid: Number(Unpaid.toFixed(2)) })).sort((a, b) => b.Unpaid - a.Unpaid);
+      break;
+    }
+    case 'items-per-type': {
+      const counts = new Map();
+      for (const item of state.items) {
+        const name = typeFor(item.typeId)?.name;
+        if (name) counts.set(name, (counts.get(name) || 0) + 1);
+      }
+      rows = [...counts].map(([Type_Name, ItemsCount]) => ({ Type_Name, ItemsCount })).sort((a, b) => b.ItemsCount - a.ItemsCount);
+      break;
+    }
+    case 'items-with-authors':
+      rows = state.itemAuthors.flatMap((link) => {
+        const item = itemFor(link.itemId);
+        const author = state.authors.find((row) => row.id === link.authorId);
+        if (!item || !author) return [];
+        return [{ Title: item.title, Author_Name: author.name, Type_Name: typeFor(item.typeId)?.name }];
+      }).sort((a, b) => a.Title.localeCompare(b.Title));
+      break;
+    case 'never-borrowed':
+      rows = state.items.filter((item) => !state.loanItems.some((link) => link.itemId === item.id)).map((item) => ({ Item_ID: item.id, Title: item.title })).sort((a, b) => a.Title.localeCompare(b.Title));
+      break;
+    case 'members-never-borrowed':
+      rows = state.members.filter((member) => !state.loans.some((loan) => loan.userId === member.id)).map((member) => ({ User_ID: member.id, Name: member.name })).sort((a, b) => a.Name.localeCompare(b.Name));
+      break;
+    case 'users-and-librarians':
+      rows = [...new Set([...state.members.map((member) => member.name), ...state.librarians.map((librarian) => librarian.name)])].sort((a, b) => a.localeCompare(b)).map((Name) => ({ Name }));
+      break;
+    case 'shared-names': {
+      const librarians = new Set(state.librarians.map((librarian) => librarian.name));
+      rows = [...new Set(state.members.map((member) => member.name).filter((name) => librarians.has(name)))].sort((a, b) => a.localeCompare(b)).map((Name) => ({ Name }));
+      break;
+    }
+    default:
+      throw new Error('Choose a valid report.');
+  }
+  return reportResult(id, rows);
 }
 
-async function close() {
-  if (poolPromise) {
-    try {
-      const pool = await poolPromise;
-      await pool.close();
-    } catch { /* Connection was already unavailable. */ }
-    poolPromise = undefined;
-  }
-}
+async function close() { return undefined; }
 
 module.exports = {
-  connect, getOverview, getTypes, getItems, saveItem, deleteItem,
+  initialize, connect, getOverview, getTypes, getItems, saveItem, deleteItem,
   getMembers, saveMember, deleteMember,
   getLoanOptions, getLoans, createLoan, returnLoan,
   getFines, getFineOptions, addFine, markFinePaid,
-  listReports: () => reports.map(({ id, name, description }) => ({ id, name, description })),
+  listReports: () => REPORTS.map(({ id, name, description }) => ({ id, name, description })),
   runReport, close,
 };
